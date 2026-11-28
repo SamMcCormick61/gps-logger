@@ -8,3 +8,5 @@ bool    motion_init(void);          // false if no accelerometer found (sleep is
 bool    motion_present(void);
 int64_t motion_last_us(void);       // esp_timer time movement was last felt
 bool    motion_arm_for_sleep(void); // clears the latched interrupt; false if moving right now
+                                    // or the sensor gives bad readings
+bool    motion_sensor_ok(void);     // false if the last arm attempt found the readings unusable
