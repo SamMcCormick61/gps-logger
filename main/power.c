@@ -148,23 +148,48 @@ static void set_clock_from_gps(const gps_fix_t *f)
     s_clock_set = true;
 }
 
+static int s_sensor_failures;   // sleep attempts in a row the accelerometer couldn't be armed
+
 static void go_to_sleep(uint32_t still_s)
 {
     ESP_LOGI(TAG, "no movement for %lu s, going to deep sleep", (unsigned long)still_s);
     logger_set_paused(true);    // closes and saves the ride
-    if (!motion_arm_for_sleep()) {
-        ESP_LOGI(TAG, "moved just now, staying awake");
-        logger_set_paused(false);
-        return;
+    bool armed = motion_arm_for_sleep();
+    bool button_only = false;
+    if (!armed) {
+        if (motion_sensor_ok()) {
+            s_sensor_failures = 0;
+            ESP_LOGI(TAG, "moved just now, staying awake");
+            logger_set_paused(false);
+            return;
+        }
+        // The accelerometer keeps giving bad readings. Staying awake would flatten
+        // the battery, so after 3 tries sleep anyway and wake on the BOOT button only.
+        if (++s_sensor_failures < 3) {
+            ESP_LOGW(TAG, "accelerometer not usable (try %d of 3), staying awake for now",
+                     s_sensor_failures);
+            logger_set_paused(false);
+            return;
+        }
+        button_only = true;
     }
-    power_event("sleep: still for %lu s, GPS off, going to deep sleep", (unsigned long)still_s);
+    s_sensor_failures = 0;
+    if (button_only) {
+        power_event("sleep: still for %lu s, GPS off, ACCELEROMETER NOT WORKING: "
+                    "press BOOT to wake", (unsigned long)still_s);
+    } else {
+        power_event("sleep: still for %lu s, GPS off, going to deep sleep",
+                    (unsigned long)still_s);
+    }
     gps_power(false);
     status_led_off();
 
-    // movement: accelerometer INT1 goes high
-    esp_sleep_enable_ext0_wakeup(CONFIG_ACCEL_INT_GPIO, 1);
-    rtc_gpio_pullup_dis(CONFIG_ACCEL_INT_GPIO);
-    rtc_gpio_pulldown_en(CONFIG_ACCEL_INT_GPIO);
+    if (!button_only) {
+        // movement: accelerometer INT1 goes high
+        esp_sleep_enable_ext0_wakeup(CONFIG_ACCEL_INT_GPIO, 1);
+        rtc_gpio_pullup_dis(CONFIG_ACCEL_INT_GPIO);
+        rtc_gpio_pulldown_en(CONFIG_ACCEL_INT_GPIO);
+    }
     // BOOT button: goes low when pressed
     esp_sleep_enable_ext1_wakeup_io(1ULL << CONFIG_WIFI_BUTTON_GPIO, ESP_EXT1_WAKEUP_ANY_LOW);
     rtc_gpio_pulldown_dis(CONFIG_WIFI_BUTTON_GPIO);

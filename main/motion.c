@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "power.h"
 #include "sdkconfig.h"
 
 #if CONFIG_ACCEL_INT_GPIO >= 0
@@ -46,34 +47,87 @@ static const char *TAG = "motion";
 #define DSH_SETT1       0x5B
 #define DSH_OUTS1       0x5F   // reading it clears the latched interrupt
 #define DSH_OUT_X_L     0x28   // X/Y/Z, 16-bit little-endian, 0.06 mg per LSB at +-2 g
+#define DSH_STATUS      0x27   // bit 3 ZYXDA: new X/Y/Z sample ready
 
 typedef enum { CHIP_NONE, CHIP_LIS3DH, CHIP_LIS3DSH } chip_t;
 
 static i2c_master_dev_handle_t s_dev;
 static chip_t                  s_chip;
 static volatile int64_t        s_last_us;
+static volatile bool           s_sensor_ok = true;  // last plausibility check passed
 
+// I2C with a few retries: a single glitch on the breadboard/perfboard wiring
+// must not leave the sensor half-configured.
 static esp_err_t wr(uint8_t reg, uint8_t val)
 {
     const uint8_t b[2] = { reg, val };
-    return i2c_master_transmit(s_dev, b, 2, 50);
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 3 && err != ESP_OK; i++) err = i2c_master_transmit(s_dev, b, 2, 50);
+    return err;
 }
 
 static esp_err_t rd(uint8_t reg, uint8_t *val)
 {
-    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 50);
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 3 && err != ESP_OK; i++) {
+        err = i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 50);
+    }
+    return err;
 }
 
 // Reads X/Y/Z in mg (LIS3DSH only).
 static bool read_xyz_mg(int *xyz)
 {
     uint8_t reg = DSH_OUT_X_L, b[6];
-    if (i2c_master_transmit_receive(s_dev, &reg, 1, b, 6, 50) != ESP_OK) return false;
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 3 && err != ESP_OK; i++) {
+        err = i2c_master_transmit_receive(s_dev, &reg, 1, b, 6, 50);
+    }
+    if (err != ESP_OK) return false;
     for (int i = 0; i < 3; i++) {
         int16_t raw = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
         xyz[i] = raw * 6 / 100;
     }
     return true;
+}
+
+// A still board must read about 1 g in total (gravity), whatever way up it is,
+// and the chip must be producing new samples. Averages a few fresh samples into xyz.
+// Returns REST_OK, REST_MOVING (readings changing) or REST_BAD (no data / not plausible).
+enum { REST_BAD = -1, REST_MOVING = 0, REST_OK = 1 };
+static int read_rest_mg(int *xyz)
+{
+    int sum[3] = { 0 }, first[3] = { 0 };
+    const int n = 4;
+    for (int k = 0; k < n; k++) {
+        uint8_t st = 0;
+        bool fresh = false;
+        for (int w = 0; w < 10 && !fresh; w++) {   // 25 Hz: a new sample every 40 ms
+            vTaskDelay(pdMS_TO_TICKS(20));
+            fresh = rd(DSH_STATUS, &st) == ESP_OK && (st & 0x08);
+        }
+        int v[3];
+        if (!fresh || !read_xyz_mg(v)) {
+            ESP_LOGW(TAG, "accelerometer: no new samples (status 0x%02x)", st);
+            return REST_BAD;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (k == 0) first[i] = v[i];
+            else if (abs(v[i] - first[i]) > 150) return REST_MOVING;
+            sum[i] += v[i];
+        }
+    }
+    long mag2 = 0;
+    for (int i = 0; i < 3; i++) {
+        xyz[i] = sum[i] / n;
+        mag2 += (long)xyz[i] * xyz[i];
+    }
+    if (mag2 < 700L * 700 || mag2 > 1300L * 1300) {
+        ESP_LOGW(TAG, "accelerometer reading not plausible: x %d y %d z %d mg "
+                      "(should total about 1000 mg)", xyz[0], xyz[1], xyz[2]);
+        return REST_BAD;
+    }
+    return REST_OK;
 }
 
 // Clears the latched movement interrupt. Returns true if movement had been latched.
@@ -146,25 +200,49 @@ static void setup_lis3dh(void)
     rd(DH_INT1_SRC, &dummy);
 }
 
-static void setup_lis3dsh(void)
+// Configures the LIS3DSH and reads the settings back. Returns false if it didn't take.
+static bool setup_lis3dsh(void)
 {
-    wr(DSH_CTRL_REG6, 0x80);  // reboot memory content
-    vTaskDelay(pdMS_TO_TICKS(20));
-    wr(DSH_CTRL_REG6, 0x10);  // auto-increment address on multi-byte reads
-    wr(DSH_CTRL_REG4, 0x47);  // 25 Hz, X/Y/Z on
-    wr(DSH_CTRL_REG5, 0x00);  // +-2 g
-    wr(DSH_CTRL_REG1, 0x00);  // wake state machine off while awake (armed before sleep)
-    wr(DSH_CTRL_REG3, 0x00);
-    vTaskDelay(pdMS_TO_TICKS(100));  // first samples
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        wr(DSH_CTRL_REG6, 0x80);  // reboot memory content
+        vTaskDelay(pdMS_TO_TICKS(20));
+        wr(DSH_CTRL_REG6, 0x10);  // auto-increment address on multi-byte reads
+        wr(DSH_CTRL_REG4, 0x47);  // 25 Hz, X/Y/Z on
+        wr(DSH_CTRL_REG5, 0x00);  // +-2 g
+        wr(DSH_CTRL_REG1, 0x00);  // wake state machine off while awake (armed before sleep)
+        wr(DSH_CTRL_REG3, 0x00);
+        vTaskDelay(pdMS_TO_TICKS(100));  // first samples
+        uint8_t r4 = 0, r5 = 0xFF, r6 = 0;
+        rd(DSH_CTRL_REG4, &r4);
+        rd(DSH_CTRL_REG5, &r5);
+        rd(DSH_CTRL_REG6, &r6);
+        if (r4 == 0x47 && r5 == 0x00 && r6 == 0x10) return true;
+        ESP_LOGW(TAG, "LIS3DSH setup didn't take (try %d): CTRL4 0x%02x CTRL5 0x%02x CTRL6 0x%02x",
+                 attempt, r4, r5, r6);
+    }
+    return false;
 }
 
 // Before deep sleep: set the wake trigger just above how the board is lying now.
 // The chip can only compare |each axis| with one threshold, so it is set above the
 // axis that carries gravity, plus the wake margin.
-static void arm_lis3dsh(void)
+static bool arm_lis3dsh(void)
 {
-    int xyz[3] = { 0, 0, 1000 };
-    read_xyz_mg(xyz);
+    int xyz[3];
+    int r = read_rest_mg(xyz);
+    if (r == REST_MOVING) return false;
+    if (r == REST_BAD) {
+        // Bad or frozen readings: set the chip up again from scratch and retry once.
+        ESP_LOGW(TAG, "re-initialising accelerometer");
+        power_event("accelerometer gave bad readings, re-initialising it");
+        r = setup_lis3dsh() ? read_rest_mg(xyz) : REST_BAD;
+        if (r == REST_MOVING) return false;
+    }
+    s_sensor_ok = (r == REST_OK);
+    if (!s_sensor_ok) {
+        power_event("accelerometer still not reading properly");
+        return false;
+    }
     int peak = 0;
     for (int i = 0; i < 3; i++) if (abs(xyz[i]) > peak) peak = abs(xyz[i]);
     int ths = (peak + CONFIG_ACCEL_WAKE_THRESHOLD_MG) * 128 / 2000 + 1;  // 15.6 mg per step
@@ -181,6 +259,7 @@ static void arm_lis3dsh(void)
     wr(DSH_SETT1, 0x01);      // SITR: CONT raises the interrupt
     wr(DSH_CTRL_REG3, 0x48);  // INT1 on, active high, latched
     wr(DSH_CTRL_REG1, 0x01);  // state machine 1 on, routed to INT1
+    return true;
 }
 
 bool motion_init(void)
@@ -248,8 +327,11 @@ bool motion_init(void)
     };
     gpio_config(&io);
 
-    if (s_chip == CHIP_LIS3DH) setup_lis3dh();
-    else                       setup_lis3dsh();
+    if (s_chip == CHIP_LIS3DH) {
+        setup_lis3dh();
+    } else if (!setup_lis3dsh()) {
+        ESP_LOGW(TAG, "LIS3DSH didn't accept its settings; will retry before sleeping");
+    }
 
     s_last_us = esp_timer_get_time();
     xTaskCreate(motion_task, "motion", 2560, NULL, 3, NULL);
@@ -268,9 +350,14 @@ int64_t motion_last_us(void)
     return s_last_us;
 }
 
+bool motion_sensor_ok(void)
+{
+    return s_sensor_ok;
+}
+
 bool motion_arm_for_sleep(void)
 {
-    if (s_chip == CHIP_LIS3DSH) arm_lis3dsh();
+    if (s_chip == CHIP_LIS3DSH && !arm_lis3dsh()) return false;
     clear_latch();
     vTaskDelay(pdMS_TO_TICKS(150));  // give it a few more samples
     return gpio_get_level(CONFIG_ACCEL_INT_GPIO) == 0;
@@ -282,5 +369,6 @@ bool motion_init(void) { return false; }
 bool motion_present(void) { return false; }
 int64_t motion_last_us(void) { return 0; }
 bool motion_arm_for_sleep(void) { return false; }
+bool motion_sensor_ok(void) { return false; }
 
 #endif
