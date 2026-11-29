@@ -6,6 +6,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -51,10 +52,13 @@ static const char *TAG = "motion";
 
 typedef enum { CHIP_NONE, CHIP_LIS3DH, CHIP_LIS3DSH } chip_t;
 
+static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
 static chip_t                  s_chip;
 static volatile int64_t        s_last_us;
 static volatile bool           s_sensor_ok = true;  // last plausibility check passed
+static char                    s_diag[200];         // why the last search failed, for the web log
+static int                     s_searches;          // how many times we've looked for the chip
 
 // I2C with a few retries: a single glitch on the breadboard/perfboard wiring
 // must not leave the sensor half-configured.
@@ -142,10 +146,21 @@ static bool clear_latch(void)
     return was_high || v != 0;
 }
 
+// Levels of the SDA/SCL lines right now (1 = high = idle). A line stuck low means
+// something is holding the bus: a chip stuck mid-transfer, a short, or no pull-up power.
+static void line_levels(int *sda, int *scl)
+{
+    *sda = gpio_get_level(CONFIG_ACCEL_SDA_GPIO);
+    *scl = gpio_get_level(CONFIG_ACCEL_SCL_GPIO);
+}
+
+static void battery_text(char *buf, size_t len);
+
 static void motion_task(void *arg)
 {
     int prev[3] = { 0 };
     bool have_prev = false;
+    int fails = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(250));
         if (s_chip == CHIP_LIS3DH) {
@@ -155,7 +170,25 @@ static void motion_task(void *arg)
         // LIS3DSH has no high-pass filter, so while awake compare each reading with
         // the last one: gravity is the same every time and cancels out.
         int xyz[3];
-        if (!read_xyz_mg(xyz)) continue;
+        if (!read_xyz_mg(xyz)) {
+            if (++fails == 4) {   // about 1 s of silence
+                int sda, scl;
+                line_levels(&sda, &scl);
+                char volt[32];
+                battery_text(volt, sizeof(volt));
+                power_event("accelerometer stopped answering at +%llds (SDA %s, SCL %s%s), "
+                            "resetting I2C bus",
+                            (long long)(esp_timer_get_time() / 1000000),
+                            sda ? "high" : "LOW", scl ? "high" : "LOW", volt);
+                i2c_master_bus_reset(s_bus);
+            } else if (fails % 40 == 0) {
+                i2c_master_bus_reset(s_bus);   // keep trying every 10 s
+            }
+            have_prev = false;
+            continue;
+        }
+        if (fails >= 4) power_event("accelerometer answering again after about %d s", fails / 4);
+        fails = 0;
         if (have_prev) {
             for (int i = 0; i < 3; i++) {
                 if (abs(xyz[i] - prev[i]) > CONFIG_ACCEL_WAKE_THRESHOLD_MG) {
@@ -262,9 +295,77 @@ static bool arm_lis3dsh(void)
     return true;
 }
 
-bool motion_init(void)
+// Frees a bus held by a chip stuck mid-byte (SDA low): clock SCL until it lets go,
+// then send a STOP. Done by hand so it works before the I2C driver exists.
+static void bus_recover(void)
 {
-    i2c_master_bus_handle_t bus;
+    const int sda = CONFIG_ACCEL_SDA_GPIO, scl = CONFIG_ACCEL_SCL_GPIO;
+    gpio_set_direction(scl, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_direction(sda, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_level(sda, 1);
+    gpio_set_level(scl, 1);
+    esp_rom_delay_us(10);
+    for (int i = 0; i < 9 && !gpio_get_level(sda); i++) {
+        gpio_set_level(scl, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(scl, 1);
+        esp_rom_delay_us(10);
+    }
+    gpio_set_level(scl, 0);   // STOP: SDA rises while SCL is high
+    esp_rom_delay_us(10);
+    gpio_set_level(sda, 0);
+    esp_rom_delay_us(10);
+    gpio_set_level(scl, 1);
+    esp_rom_delay_us(10);
+    gpio_set_level(sda, 1);
+    esp_rom_delay_us(10);
+}
+
+// Reads the idle levels of SDA/SCL with the S3's pull-ups on, before the driver uses them.
+static void idle_levels(int *sda, int *scl)
+{
+    const gpio_config_t in = {
+        .pin_bit_mask = (1ULL << CONFIG_ACCEL_SDA_GPIO) | (1ULL << CONFIG_ACCEL_SCL_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&in);
+    esp_rom_delay_us(100);
+    line_levels(sda, scl);
+}
+
+static const char *err_text(esp_err_t e)
+{
+    if (e == ESP_ERR_NOT_FOUND) return "no reply (NACK)";
+    if (e == ESP_ERR_TIMEOUT)   return "bus timeout";
+    return esp_err_to_name(e);
+}
+
+static void battery_text(char *buf, size_t len)
+{
+    int mv = power_supply_mv();
+    if (mv > 0) snprintf(buf, len, ", battery %d.%02d V", mv / 1000, (mv % 1000) / 10);
+    else buf[0] = '\0';
+}
+
+// One full look for the chip: check the lines, free the bus if needed, probe each
+// address a few times. Returns the address that answered, or 0 and fills s_diag.
+static uint16_t search(void)
+{
+    s_searches++;
+    if (s_bus) {
+        i2c_del_master_bus(s_bus);
+        s_bus = NULL;
+    }
+    int sda, scl;
+    idle_levels(&sda, &scl);
+    bool recovered = false;
+    int sda2 = sda, scl2 = scl;
+    if (!sda || !scl) {
+        bus_recover();
+        recovered = true;
+        idle_levels(&sda2, &scl2);
+    }
     const i2c_master_bus_config_t bc = {
         .i2c_port = I2C_NUM_0,
         .sda_io_num = CONFIG_ACCEL_SDA_GPIO,
@@ -273,39 +374,53 @@ bool motion_init(void)
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,  // the breakout normally has its own too
     };
-    if (i2c_new_master_bus(&bc, &bus) != ESP_OK) return false;
+    if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
+        s_bus = NULL;
+        snprintf(s_diag, sizeof(s_diag), "I2C driver failed to start");
+        return 0;
+    }
 
-    static const uint16_t addrs[] = { 0x19, 0x18, 0x1D, 0x1E };
-    uint16_t addr = 0;
-    for (int i = 0; i < 4 && !addr; i++) {
-        if (i2c_master_probe(bus, addrs[i], 50) == ESP_OK) addr = addrs[i];
-    }
-    if (!addr) {
-        ESP_LOGW(TAG, "no accelerometer on SDA %d / SCL %d, deep sleep disabled",
-                 CONFIG_ACCEL_SDA_GPIO, CONFIG_ACCEL_SCL_GPIO);
-        scan_bus(bus, "as wired");
-        i2c_del_master_bus(bus);
-        // wiring check: try again with SDA and SCL swapped
-        i2c_master_bus_config_t sw = bc;
-        sw.sda_io_num = CONFIG_ACCEL_SCL_GPIO;
-        sw.scl_io_num = CONFIG_ACCEL_SDA_GPIO;
-        if (i2c_new_master_bus(&sw, &bus) == ESP_OK) {
-            if (scan_bus(bus, "with SDA/SCL swapped")) {
-                ESP_LOGW(TAG, "-> the SDA and SCL wires are swapped, swap them over");
+    static const uint16_t addrs[] = { 0x1D, 0x1E, 0x19, 0x18 };
+    esp_err_t first_err = ESP_OK;
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 4; i++) {
+            esp_err_t e = i2c_master_probe(s_bus, addrs[i], 50);
+            if (e == ESP_OK) {
+                if (round || recovered) {
+                    ESP_LOGW(TAG, "accelerometer answered on try %d (lines were SDA %d SCL %d)",
+                             round + 1, sda, scl);
+                }
+                return addrs[i];
             }
-            i2c_del_master_bus(bus);
+            if (i == 0 && round == 0) first_err = e;
         }
-        return false;
+        i2c_master_bus_reset(s_bus);
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
+    char volt[32];
+    battery_text(volt, sizeof(volt));
+    snprintf(s_diag, sizeof(s_diag), "SDA %s, SCL %s%s; 0x1D gave %s%s",
+             sda ? "high" : "LOW", scl ? "high" : "LOW",
+             recovered ? (sda2 && scl2 ? " (bus freed)" : " (STILL LOW after bus recovery)") : "",
+             err_text(first_err), volt);
+    ESP_LOGW(TAG, "no accelerometer: %s", s_diag);
+    return 0;
+}
+
+// Sets up the chip once it has answered. Returns false if it isn't a known one.
+static bool attach(uint16_t addr)
+{
     const i2c_device_config_t dc = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = addr,
         .scl_speed_hz = 100000,
     };
-    i2c_master_bus_add_device(bus, &dc, &s_dev);
+    i2c_master_dev_handle_t dev;
+    if (i2c_master_bus_add_device(s_bus, &dc, &dev) != ESP_OK) return false;
+    s_dev = dev;
 
     uint8_t who = 0;
-    rd(WHO_AM_I, &who);
+    esp_err_t e = rd(WHO_AM_I, &who);
     const char *name;
     if (who == 0x33) {
         s_chip = CHIP_LIS3DH;
@@ -314,8 +429,10 @@ bool motion_init(void)
         s_chip = CHIP_LIS3DSH;
         name = "LIS3DSH";
     } else {
-        ESP_LOGW(TAG, "chip at 0x%02x has WHO_AM_I 0x%02x, not a LIS3DH/LIS3DSH, "
-                      "deep sleep disabled", addr, who);
+        snprintf(s_diag, sizeof(s_diag), "chip at 0x%02x answered but WHO_AM_I is 0x%02x (%s), "
+                 "expected 0x3F", addr, who, e == ESP_OK ? "read OK" : err_text(e));
+        ESP_LOGW(TAG, "%s", s_diag);
+        i2c_master_bus_rm_device(dev);
         s_dev = NULL;
         return false;
     }
@@ -334,10 +451,54 @@ bool motion_init(void)
     }
 
     s_last_us = esp_timer_get_time();
-    xTaskCreate(motion_task, "motion", 2560, NULL, 3, NULL);
+    s_sensor_ok = true;
+    xTaskCreate(motion_task, "motion", 3072, NULL, 3, NULL);
     ESP_LOGI(TAG, "%s found at 0x%02x, wake threshold %d mg", name, addr,
              CONFIG_ACCEL_WAKE_THRESHOLD_MG);
     return true;
+}
+
+bool motion_init(void)
+{
+    uint16_t addr = search();
+    if (addr) return attach(addr);
+
+    // wiring check (serial log only): try again with SDA and SCL swapped
+    i2c_del_master_bus(s_bus);
+    s_bus = NULL;
+    i2c_master_bus_handle_t bus;
+    const i2c_master_bus_config_t sw = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = CONFIG_ACCEL_SCL_GPIO,
+        .scl_io_num = CONFIG_ACCEL_SDA_GPIO,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    if (i2c_new_master_bus(&sw, &bus) == ESP_OK) {
+        if (scan_bus(bus, "with SDA/SCL swapped")) {
+            ESP_LOGW(TAG, "-> the SDA and SCL wires are swapped, swap them over");
+        }
+        i2c_del_master_bus(bus);
+    }
+    return false;
+}
+
+bool motion_retry(void)
+{
+    if (s_dev) return true;
+    uint16_t addr = search();
+    return addr && attach(addr);
+}
+
+const char *motion_diag(void)
+{
+    return s_diag;
+}
+
+int motion_searches(void)
+{
+    return s_searches;
 }
 
 bool motion_present(void)
@@ -352,11 +513,12 @@ int64_t motion_last_us(void)
 
 bool motion_sensor_ok(void)
 {
-    return s_sensor_ok;
+    return s_dev && s_sensor_ok;
 }
 
 bool motion_arm_for_sleep(void)
 {
+    if (!s_dev) return false;
     if (s_chip == CHIP_LIS3DSH && !arm_lis3dsh()) return false;
     clear_latch();
     vTaskDelay(pdMS_TO_TICKS(150));  // give it a few more samples
@@ -370,5 +532,8 @@ bool motion_present(void) { return false; }
 int64_t motion_last_us(void) { return 0; }
 bool motion_arm_for_sleep(void) { return false; }
 bool motion_sensor_ok(void) { return false; }
+bool motion_retry(void) { return false; }
+const char *motion_diag(void) { return ""; }
+int motion_searches(void) { return 0; }
 
 #endif

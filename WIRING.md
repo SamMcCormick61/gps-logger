@@ -128,6 +128,8 @@ Most NEO-6M breakouts (GY-NEO6MV2) have their own small regulator. Fed with 3.3 
 
 This halves 4.2 V to 2.1 V for the ADC. It costs about 20 µA all the time, which is negligible.
 
+Then set `idf.py menuconfig` → **GPS logger → Battery voltage sense pin** to 1 (any of GPIO1-10 works; on the Super Mini / S3-Zero GPIO1 is free too). The battery voltage is then added to every start, wake and sleep line in the web page's log, with a LOW warning under 3.4 V. Below that a 3.3 V LDO can't keep its output up, so the accelerometer and GPS see a sagging supply.
+
 ## Pins to leave alone
 
 - **GPIO35, 36, 37**: used internally by the 8 MB PSRAM on the N16R8. Do not connect them.

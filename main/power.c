@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 #include "driver/rtc_io.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_app_desc.h"
 #include "esp_system.h"
 #include "nvs.h"
@@ -33,6 +36,59 @@ static const char *TAG = "power";
 static uint32_t          s_wake_causes;
 static esp_reset_reason_t s_reset_reason;
 static volatile uint32_t s_sleep_s = CONFIG_SLEEP_IDLE_MIN * 60;
+
+// ---- battery voltage (optional divider) ----
+
+#define BATTERY_LOW_MV 3400   // below this a 3.3 V LDO is in dropout and the rail sags
+
+#if CONFIG_BATTERY_ADC_GPIO >= 0
+static adc_oneshot_unit_handle_t s_adc;
+static adc_cali_handle_t         s_cali;
+static adc_channel_t             s_chan;
+
+static void battery_init(void)
+{
+    adc_unit_t unit;
+    if (adc_oneshot_io_to_channel(CONFIG_BATTERY_ADC_GPIO, &unit, &s_chan) != ESP_OK) return;
+    const adc_oneshot_unit_init_cfg_t uc = { .unit_id = unit };
+    if (adc_oneshot_new_unit(&uc, &s_adc) != ESP_OK) { s_adc = NULL; return; }
+    const adc_oneshot_chan_cfg_t cc = { .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT };
+    adc_oneshot_config_channel(s_adc, s_chan, &cc);
+    const adc_cali_curve_fitting_config_t cal = {
+        .unit_id = unit, .chan = s_chan, .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    if (adc_cali_create_scheme_curve_fitting(&cal, &s_cali) != ESP_OK) s_cali = NULL;
+}
+
+int power_supply_mv(void)
+{
+    if (!s_adc || !s_cali) return -1;
+    int sum = 0, n = 0;
+    for (int i = 0; i < 8; i++) {
+        int raw, mv;
+        if (adc_oneshot_read(s_adc, s_chan, &raw) == ESP_OK &&
+            adc_cali_raw_to_voltage(s_cali, raw, &mv) == ESP_OK) {
+            sum += mv;
+            n++;
+        }
+    }
+    return n ? sum / n * CONFIG_BATTERY_DIVIDER_X100 / 100 : -1;
+}
+#else
+static void battery_init(void) {}
+int power_supply_mv(void) { return -1; }
+#endif
+
+// ", battery 3.71 V" (with a LOW warning), or "" if no divider is fitted
+static const char *battery_note(void)
+{
+    static char buf[80];
+    int mv = power_supply_mv();
+    if (mv <= 0) return "";
+    snprintf(buf, sizeof(buf), ", battery %d.%02d V%s", mv / 1000, (mv % 1000) / 10,
+             mv < BATTERY_LOW_MV ? " (LOW: 3.3 V supply will sag, charge it)" : "");
+    return buf;
+}
 
 // ---- event log ----
 
@@ -115,6 +171,7 @@ static void load_sleep_s(void)
 
 void power_init(void)
 {
+    battery_init();
     s_wake_causes = esp_sleep_get_wakeup_causes();
     s_reset_reason = esp_reset_reason();
     if (s_wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT0)) {
@@ -168,6 +225,10 @@ static void go_to_sleep(uint32_t still_s)
         if (++s_sensor_failures < 3) {
             ESP_LOGW(TAG, "accelerometer not usable (try %d of 3), staying awake for now",
                      s_sensor_failures);
+            if (!motion_present()) {
+                power_event("accelerometer still missing at sleep time (try %d of 3): %s",
+                            s_sensor_failures, motion_diag());
+            }
             logger_set_paused(false);
             return;
         }
@@ -176,10 +237,10 @@ static void go_to_sleep(uint32_t still_s)
     s_sensor_failures = 0;
     if (button_only) {
         power_event("sleep: still for %lu s, GPS off, ACCELEROMETER NOT WORKING: "
-                    "press BOOT to wake", (unsigned long)still_s);
+                    "press BOOT to wake%s", (unsigned long)still_s, battery_note());
     } else {
-        power_event("sleep: still for %lu s, GPS off, going to deep sleep",
-                    (unsigned long)still_s);
+        power_event("sleep: still for %lu s, GPS off, going to deep sleep%s",
+                    (unsigned long)still_s, battery_note());
     }
     gps_power(false);
     status_led_off();
@@ -202,9 +263,16 @@ static void go_to_sleep(uint32_t still_s)
 static void power_task(void *arg)
 {
     int64_t busy_us = esp_timer_get_time();  // last time Wi-Fi was on or GPS saw real speed
+    int tick = 0;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
+        // Accelerometer missing: keep looking every 10 s instead of giving up for the boot.
+        if (!motion_present() && ++tick % 10 == 0 && motion_retry()) {
+            power_event("accelerometer found on search %d (+%llds)%s, deep sleep back on",
+                        motion_searches(), (long long)(esp_timer_get_time() / 1000000),
+                        battery_note());
+        }
         int64_t now = esp_timer_get_time();
         gps_fix_t f;
         gps_get_fix(&f);
@@ -228,17 +296,16 @@ void power_start(void)
 {
     load_sleep_s();
     if (s_wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT0)) {
-        power_event("wake: movement");
+        power_event("wake: movement%s", battery_note());
     } else if (s_wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) {
-        power_event("wake: BOOT button");
+        power_event("wake: BOOT button%s", battery_note());
     } else {
-        power_event("start: %s, firmware %s", reset_text(s_reset_reason),
-                    esp_app_get_description()->version);
+        power_event("start: %s, firmware %s%s", reset_text(s_reset_reason),
+                    esp_app_get_description()->version, battery_note());
     }
 #if CONFIG_ACCEL_INT_GPIO >= 0
     if (!motion_present()) {
-        power_event("no accelerometer found, deep sleep disabled");
-        return;
+        power_event("no accelerometer found: %s. Will keep looking every 10 s", motion_diag());
     }
     xTaskCreate(power_task, "power", 4096, NULL, 2, NULL);
     if (s_sleep_s) ESP_LOGI(TAG, "deep sleep after %lu s without movement", (unsigned long)s_sleep_s);

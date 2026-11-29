@@ -83,12 +83,12 @@ void app_main(void)
         nvs_flash_init();
     }
     status_led_init();
+    motion_init();   // before the GPS is powered, so its start-up current can't upset the search
     gps_init();
     vTaskDelay(pdMS_TO_TICKS(1000));  // let the GPS finish booting before configuring it
     gps_configure();
     logger_init();
     webui_init();
-    motion_init();
     power_start();
 
     uint32_t last_fix_count = 0;
