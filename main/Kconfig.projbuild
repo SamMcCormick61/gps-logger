@@ -1,5 +1,8 @@
 menu "GPS logger"
 
+    # All pin choices live here. The defaults are for the ESP32-S3 Zero as wired
+    # in WIRING.md. Other boards: sdkconfig.supermini, sdkconfig.n16r8.
+
     choice GPS_MODEL
         prompt "GPS module"
         default GPS_MODEL_NEO6M
@@ -11,7 +14,7 @@ menu "GPS logger"
 
     config GPS_POWER_GPIO
         int "GPS power switch pin, P-MOSFET gate (-1 = GPS always powered)"
-        default -1
+        default 6
         range -1 21
         help
             Driven low to power the GPS. A resistor from the gate to 3.3 V keeps
@@ -29,20 +32,21 @@ menu "GPS logger"
 
     config GPS_TX_GPIO
         int "S3 TX pin (wire to GPS RX)"
-        default 12
+        default 11
         range 0 48
 
     config GPS_RX_GPIO
         int "S3 RX pin (wire to GPS TX)"
-        default 13
+        default 12
         range 0 48
 
     config STATUS_LED_GPIO
         int "WS2812 RGB status LED pin (-1 = no LED)"
-        default 48
+        default -1
         range -1 48
         help
             ESP32-S3 Super Mini: usually 48. Waveshare ESP32-S3-Zero: 21.
+            Off (-1) by default to save power.
 
     config WIFI_AP_PASSWORD
         string "Wi-Fi hotspot password (8+ characters)"
@@ -57,16 +61,16 @@ menu "GPS logger"
         default 10
 
     config ACCEL_SDA_GPIO
-        int "LIS3DH SDA pin"
-        default 5
+        int "Accelerometer SDA pin"
+        default 4
 
     config ACCEL_SCL_GPIO
-        int "LIS3DH SCL pin"
-        default 6
+        int "Accelerometer SCL pin"
+        default 5
 
     config ACCEL_INT_GPIO
-        int "LIS3DH INT1 pin, wakes from deep sleep (-1 = no accelerometer)"
-        default 4
+        int "Accelerometer INT1 pin, wakes from deep sleep (-1 = no accelerometer)"
+        default 3
         range -1 21
         help
             Must be GPIO0-21 (RTC pins) to wake the S3 from deep sleep.

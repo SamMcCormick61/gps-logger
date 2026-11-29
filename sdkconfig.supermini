@@ -1,0 +1,9 @@
+# Pins for the ESP32-S3 Super Mini breadboard build (the old default):
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.supermini" build
+CONFIG_GPS_TX_GPIO=12
+CONFIG_GPS_RX_GPIO=13
+CONFIG_GPS_POWER_GPIO=7
+CONFIG_STATUS_LED_GPIO=48
+CONFIG_ACCEL_SDA_GPIO=5
+CONFIG_ACCEL_SCL_GPIO=6
+CONFIG_ACCEL_INT_GPIO=4
