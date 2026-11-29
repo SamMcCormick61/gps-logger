@@ -269,8 +269,8 @@ static void power_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(1000));
         // Accelerometer missing: keep looking every 10 s instead of giving up for the boot.
         if (!motion_present() && ++tick % 10 == 0 && motion_retry()) {
-            power_event("accelerometer found on search %d (+%llds)%s, deep sleep back on",
-                        motion_searches(), (long long)(esp_timer_get_time() / 1000000),
+            power_event("accelerometer found: %s on search %d (+%llds)%s, deep sleep back on",
+                        motion_found(), motion_searches(), (long long)(esp_timer_get_time() / 1000000),
                         battery_note());
         }
         int64_t now = esp_timer_get_time();
@@ -304,8 +304,12 @@ void power_start(void)
                     esp_app_get_description()->version, battery_note());
     }
 #if CONFIG_ACCEL_INT_GPIO >= 0
-    if (!motion_present()) {
-        power_event("no accelerometer found: %s. Will keep looking every 10 s", motion_diag());
+    if (motion_present()) {
+        power_event("accelerometer found: %s (SDA %d, SCL %d, INT1 %d)", motion_found(),
+                    CONFIG_ACCEL_SDA_GPIO, CONFIG_ACCEL_SCL_GPIO, CONFIG_ACCEL_INT_GPIO);
+    } else {
+        power_event("no accelerometer found on SDA %d, SCL %d: %s. Will keep looking every 10 s",
+                    CONFIG_ACCEL_SDA_GPIO, CONFIG_ACCEL_SCL_GPIO, motion_diag());
     }
     xTaskCreate(power_task, "power", 4096, NULL, 2, NULL);
     if (s_sleep_s) ESP_LOGI(TAG, "deep sleep after %lu s without movement", (unsigned long)s_sleep_s);

@@ -59,6 +59,7 @@ static volatile int64_t        s_last_us;
 static volatile bool           s_sensor_ok = true;  // last plausibility check passed
 static char                    s_diag[200];         // why the last search failed, for the web log
 static int                     s_searches;          // how many times we've looked for the chip
+static char                    s_found[64];         // "LIS3DSH at 0x1d", once found
 
 // I2C with a few retries: a single glitch on the breadboard/perfboard wiring
 // must not leave the sensor half-configured.
@@ -453,6 +454,7 @@ static bool attach(uint16_t addr)
     s_last_us = esp_timer_get_time();
     s_sensor_ok = true;
     xTaskCreate(motion_task, "motion", 3072, NULL, 3, NULL);
+    snprintf(s_found, sizeof(s_found), "%s at 0x%02x", name, addr);
     ESP_LOGI(TAG, "%s found at 0x%02x, wake threshold %d mg", name, addr,
              CONFIG_ACCEL_WAKE_THRESHOLD_MG);
     return true;
@@ -489,6 +491,11 @@ bool motion_retry(void)
     if (s_dev) return true;
     uint16_t addr = search();
     return addr && attach(addr);
+}
+
+const char *motion_found(void)
+{
+    return s_found;
 }
 
 const char *motion_diag(void)
@@ -534,6 +541,7 @@ bool motion_arm_for_sleep(void) { return false; }
 bool motion_sensor_ok(void) { return false; }
 bool motion_retry(void) { return false; }
 const char *motion_diag(void) { return ""; }
+const char *motion_found(void) { return ""; }
 int motion_searches(void) { return 0; }
 
 #endif
