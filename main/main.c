@@ -76,6 +76,15 @@ void app_main(void)
     sleep_current_test();
 #endif
     confirm_running_app();
+    ESP_LOGI(TAG, "pins: accel SDA %d SCL %d INT1 %d | GPS TX %d RX %d power %d (%s) | LED %d",
+             CONFIG_ACCEL_SDA_GPIO, CONFIG_ACCEL_SCL_GPIO, CONFIG_ACCEL_INT_GPIO,
+             CONFIG_GPS_TX_GPIO, CONFIG_GPS_RX_GPIO, CONFIG_GPS_POWER_GPIO,
+#if CONFIG_GPS_POWER_ACTIVE_HIGH
+             "high = on",
+#else
+             "low = on",
+#endif
+             CONFIG_STATUS_LED_GPIO);
     power_init();
     esp_err_t err = nvs_flash_init();  // Wi-Fi keeps its calibration data here
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
