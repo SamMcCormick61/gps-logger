@@ -19,24 +19,28 @@ Firmware version: 0.6.4 (ESP-IDF v6.0)
 
 | Part | Notes |
 |---|---|
-| ESP32-S3 board | Test board: ESP32-S3 Super Mini / S3 Zero (default build). Final: bare ESP32-S3-WROOM-1-N16R8. |
+| ESP32-S3 board | Test board: ESP32-S3 Zero (default build) or Super Mini. Final: bare ESP32-S3-WROOM-1-N16R8. |
 | GPS | NEO-6M or ATGM336H on UART |
 | Accelerometer | LIS3DH or LIS3DSH on I2C, INT1 for wake |
-| GPS power switch | AO3401 P-MOSFET (or a PNP/NPN transistor) on GPIO7 |
+| GPS power switch | AO3401 P-MOSFET (or a PNP/NPN transistor) on GPIO6 (S3 Zero) / GPIO7 |
 | Battery | Li-ion (e.g. 2× 18650 in parallel) into a low-quiescent 3.3 V LDO (HT7333, ME6211, RT9080) |
 
-### Default pinout (Super Mini build)
+### Default pinout (ESP32-S3 Zero build)
+
+All pins are set in `idf.py menuconfig` → **GPS logger**; these are its defaults.
 
 | Signal | GPIO |
 |---|---|
-| GPS TX → S3 RX | 13 |
-| GPS RX ← S3 TX | 12 |
-| Accelerometer SDA / SCL | 5 / 6 |
-| Accelerometer INT1 | 4 |
-| GPS power switch | 7 |
+| GPS TX → S3 RX | 12 |
+| GPS RX ← S3 TX | 11 |
+| Accelerometer SDA / SCL | 4 / 5 |
+| Accelerometer INT1 | 3 |
+| GPS power switch (low = on) | 6 |
+| Status LED | off (-1) |
 | Wi-Fi button | 0 (BOOT) |
 
-The N16R8 build moves the GPS to GPIO18 (RX) / 17 (TX). Full wiring for both boards, the power switch options and the module support parts are in [WIRING.md](WIRING.md).
+Super Mini (old breadboard build): add `sdkconfig.supermini` (GPS 13/12, accel 5/6/4, GPS power 7, LED 48).
+Bare N16R8: add `sdkconfig.n16r8` (GPS 18/17, accel 5/6/4, GPS power 7). Full wiring is in [WIRING.md](WIRING.md).
 
 ## Building
 
@@ -61,7 +65,9 @@ Sleep-current test build (deep-sleeps 10 s after boot, nothing else):
 idf.py -B build_sleeptest -D SDKCONFIG=build_sleeptest/sdkconfig -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sleeptest" -p COMx flash monitor
 ```
 
-Settings live under `idf.py menuconfig` → **GPS logger**. Commit changes you want to keep to `sdkconfig.defaults` (or the board-specific file); the generated `sdkconfig` is not tracked.
+Settings, including every pin, live under `idf.py menuconfig` → **GPS logger**. Pins are not set in `sdkconfig.defaults`; only the board overlay files (`sdkconfig.supermini`, `sdkconfig.n16r8`) change them. The generated `sdkconfig` is not tracked.
+
+Super Mini: `idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.supermini" set-target esp32s3` (delete `sdkconfig` first when switching boards).
 
 ## Status LED
 

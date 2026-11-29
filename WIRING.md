@@ -1,6 +1,24 @@
 # Wiring
 
-## Breadboard test: ESP32-S3 Super Mini + NEO-6M (the default build)
+## ESP32-S3 Zero (the default build)
+
+Pins are the defaults in `idf.py menuconfig` → **GPS logger**.
+
+| Part | S3 Zero pin |
+|---|---|
+| GPS TX (S3 RX) | 12 |
+| GPS RX (S3 TX) | 11 |
+| GPS power switch (PNP/P-MOSFET, low = on) | 6 |
+| Accelerometer SDA | 4 |
+| Accelerometer SCL | 5 |
+| Accelerometer INT1 | 3 |
+| Accelerometer VCC, CS, SDO | 3V3 |
+| Accelerometer GND | GND |
+
+The switch circuits below are the same, just on pin 6 instead of 7.
+
+
+## ESP32-S3 Super Mini + NEO-6M (build with `sdkconfig.supermini`)
 
 | NEO-6M | Super Mini pin |
 |---|---|
@@ -13,7 +31,7 @@ That's all. The Super Mini already has the regulator, EN/BOOT parts and USB-C. P
 
 Flash it from the ESP-IDF 6.0 command prompt in the `gps-logger` folder:
 ```
-idf.py set-target esp32s3
+idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.supermini" set-target esp32s3
 idf.py -p COMx flash monitor
 ```
 If flashing fails to connect, hold BOOT, tap RST, release BOOT, then retry.
