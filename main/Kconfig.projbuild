@@ -80,6 +80,20 @@ menu "GPS logger"
         int "Default deep sleep delay in minutes (0 = never); the web page setting overrides it"
         default 5
 
+    config BATTERY_ADC_GPIO
+        int "Battery voltage sense pin, ADC1 (-1 = not fitted)"
+        default -1
+        range -1 10
+        help
+            Two equal resistors (e.g. 100k + 100k, plus 100 nF from the pin to GND)
+            from battery + to GND, middle to this pin (GPIO1-10). The battery voltage
+            is then written to the sleep/wake log on the web page.
+
+    config BATTERY_DIVIDER_X100
+        int "Battery divider ratio x100 (200 = two equal resistors)"
+        default 200
+        depends on BATTERY_ADC_GPIO >= 0
+
     config SLEEP_CURRENT_TEST
         bool "Sleep current test: deep sleep 10 s after power-on, nothing else runs"
         default n

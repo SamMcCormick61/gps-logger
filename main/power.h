@@ -12,6 +12,10 @@ void power_start(void);       // writes the start-up event, starts the idle watc
 uint32_t power_get_sleep_s(void);
 void     power_set_sleep_s(uint32_t s);   // saved to flash, takes effect at once
 
+// Battery voltage in mV from the optional divider on CONFIG_BATTERY_ADC_GPIO,
+// or -1 if none is fitted.
+int power_supply_mv(void);
+
 // Event log on flash (/logs/events.txt): start-up / wake / sleep lines with UTC time.
 void power_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define POWER_EVENTS_PATH     "/logs/events.txt"
